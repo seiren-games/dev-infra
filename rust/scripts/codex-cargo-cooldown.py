@@ -3,14 +3,11 @@
 """Check Cargo's effective cooldown without changing the project or its policy."""
 
 import datetime
-import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import tarfile
 import tempfile
 import tomllib
 
@@ -19,42 +16,39 @@ OLD_VERSION = "1.0.0"
 NEW_VERSION = "1.0.1"
 
 
+def configured_age() -> datetime.timedelta:
+    # Read the managed policy beside this script, independent of Cargo's cwd.
+    policy = Path(__file__).resolve().parents[1] / ".cargo/config.toml"
+    with policy.open("rb") as file:
+        age = tomllib.load(file)["registry"]["global-min-publish-age"]
+    days, unit = age.split()
+    if unit != "days" or int(days) < 1:
+        raise ValueError("共有の cooldown は正の整数と days で指定してください。")
+    return datetime.timedelta(days=int(days))
+
+
 def create_probe(root: Path) -> Path:
     registry = root / "registry"
     index = registry / "index" / DEPENDENCY[:2] / DEPENDENCY[2:4] / DEPENDENCY
     index.parent.mkdir(parents=True)
+    # Only the index is needed for lockfile generation. Bracket the configured
+    # cutoff with a minute of slack for the subprocess timeout and rounding.
+    cutoff = datetime.datetime.now(datetime.timezone.utc) - configured_age()
     entries = []
     for version, published in (
-        (OLD_VERSION, "2000-01-01T00:00:00Z"),
-        (
-            NEW_VERSION,
-            datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        ),
+        (OLD_VERSION, cutoff),
+        (NEW_VERSION, cutoff + datetime.timedelta(minutes=1)),
     ):
-        archive = registry / f"{DEPENDENCY}-{version}.crate"
-        with tarfile.open(archive, "w:gz") as tar:
-            files = {
-                "Cargo.toml": (
-                    f'[package]\nname = "{DEPENDENCY}"\n'
-                    f'version = "{version}"\nedition = "2021"\n'
-                ),
-                "src/lib.rs": "",
-            }
-            for filename, content in files.items():
-                data = content.encode()
-                entry = tarfile.TarInfo(f"{DEPENDENCY}-{version}/{filename}")
-                entry.size = len(data)
-                tar.addfile(entry, io.BytesIO(data))
         entries.append(
             json.dumps(
                 {
                     "name": DEPENDENCY,
                     "vers": version,
                     "deps": [],
-                    "cksum": hashlib.sha256(archive.read_bytes()).hexdigest(),
+                    "cksum": "0" * 64,
                     "features": {},
                     "yanked": False,
-                    "pubtime": published,
+                    "pubtime": published.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 }
             )
         )
@@ -69,13 +63,38 @@ def create_probe(root: Path) -> Path:
     return registry
 
 
+def reject_registry_overrides() -> None:
+    # A crates.io resolution alone cannot detect overrides for other registries.
+    message = "registry 個別の min-publish-age は設定できません。"
+    for key in os.environ:
+        if key.startswith("CARGO_REGISTRIES_") and key.endswith("_MIN_PUBLISH_AGE"):
+            raise RuntimeError(f"{message} ({key})")
+
+    cwd = Path.cwd()
+    directories = [parent / ".cargo" for parent in (cwd, *cwd.parents)]
+    directories.append(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")))
+    for directory in set(directories):
+        config = directory / "config"
+        if not config.is_file():
+            config = directory / "config.toml"
+        if config.is_file():
+            with config.open("rb") as file:
+                registries = tomllib.load(file).get("registries", {})
+            if any("min-publish-age" in entry for entry in registries.values()):
+                raise RuntimeError(f"{message} ({config})")
+
+
 def check_cooldown() -> None:
+    reject_registry_overrides()
     with tempfile.TemporaryDirectory(prefix="codex-cargo-cooldown-") as directory:
         root = Path(directory)
         registry = create_probe(root)
         # Keep the session cwd: Cargo loads its configuration from cwd, even
         # when --manifest-path points elsewhere. Only the registry source is
-        # replaced; no cooldown flag, config, environment, or Cargo version is set.
+        # replaced. Keep the lockfile inside the probe even if the project
+        # normally redirects it elsewhere.
+        lockfile = root / "lock" / "Cargo.lock"
+        lockfile.parent.mkdir()
         result = subprocess.run(
             [
                 "cargo",
@@ -88,6 +107,7 @@ def check_cooldown() -> None:
                 "--config",
                 f"source.codex-cooldown-probe.local-registry={json.dumps(str(registry))}",
             ],
+            env=dict(os.environ, CARGO_RESOLVER_LOCKFILE_PATH=str(lockfile)),
             capture_output=True,
             text=True,
             timeout=15,
@@ -99,13 +119,13 @@ def check_cooldown() -> None:
             raise RuntimeError(
                 f"Cargo の cooldown 検証用の依存解決に失敗しました (exit {result.returncode})。"
             )
-        with (root / "Cargo.lock").open("rb") as lockfile:
-            packages = tomllib.load(lockfile)["package"]
+        with lockfile.open("rb") as file:
+            packages = tomllib.load(file)["package"]
         selected = [p["version"] for p in packages if p["name"] == DEPENDENCY]
         if selected != [OLD_VERSION]:
             raise RuntimeError(
-                "Cargo が公開直後の検証用パッケージを除外しませんでした。"
-                "ログイン後の PATH と Cargo の cooldown 設定を確認してください。"
+                "Cargo が cooldown 期間内の検証用パッケージを除外しませんでした。"
+                "Nix 開発環境の Cargo と .cargo/config.toml を確認してください。"
             )
 
 
@@ -142,7 +162,7 @@ def session_start() -> dict:
         "hookSpecificOutput": {
             "hookEventName": "SessionStart",
             "additionalContext": (
-                "Bash ログイン後の Cargo で、公開直後の検証用パッケージが"
+                "Bash ログイン後の Cargo で、cooldown 期間内の検証用パッケージが"
                 "新しい依存解決から除外されることを確認しました。"
                 "これは起動時の crates.io 用 cooldown の動作確認です。"
             ),

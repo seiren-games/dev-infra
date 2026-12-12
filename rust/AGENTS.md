@@ -10,9 +10,9 @@
   - 読み取り専用の例: `git diff`, `git log`, `git fsck`, `git show`, `git status`
 
 ### Rust開発環境
-- registry依存のサプライチェーン攻撃対策として、公開後、設定されたcooldown期間を経過していないversionを新しい依存解決の候補から除外する`min-publish-age`を適用し、そのために固定したNightly Cargoを使用している。
-- 依存追加・更新の具体的なルールと禁止事項は`rust-dependency-policy` skillを正本とする。
-- 依存解決で最新versionが選択されない場合はcooldown、Cargoの問題に遭遇した場合はNightly固有の不具合である可能性を考慮する。
+- 依存の追加・更新には、プロジェクトの Nix 開発環境にある stable Cargo を使用する。direnv が有効でない場合は `nix develop --no-update-lock-file --command cargo …` を使う。
+- 最新版が選ばれない場合は、`.cargo/config.toml` の `registry.global-min-publish-age` を確認する。公開日時がわかる registry 依存では、設定期間を経過していない版が新しい依存解決の候補から除外される。
+- 依存追加・更新の具体的なルールと禁止事項は `rust-dependency-policy` skill を正本とする。
 
 ## 実装
 - 型安全な実装を心がける。

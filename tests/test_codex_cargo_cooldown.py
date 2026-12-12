@@ -15,8 +15,6 @@ HOOK = TEST_ROOT / "rust/scripts/codex-cargo-cooldown.py"
 CONFIG = TEST_ROOT / "rust/.codex/config.toml"
 POLICY_PATH = TEST_ROOT / "rust/.cargo/config.toml"
 BASH = os.environ["DEV_INFRA_TEST_BASH"]
-CARGO = os.environ["DEV_INFRA_TEST_CARGO"]
-POLICY_CARGO = os.environ["DEV_INFRA_TEST_POLICY_CARGO"]
 
 
 class SessionStartTests(unittest.TestCase):
@@ -42,9 +40,8 @@ class SessionStartTests(unittest.TestCase):
             "if os.environ.get('PROBE_TEST_FAIL'):\n"
             "    print('private diagnostic must not leak', file=sys.stderr)\n"
             "    sys.exit(101)\n"
-            "root = pathlib.Path(args[args.index('--manifest-path') + 1]).parent\n"
             "version = os.environ.get('PROBE_TEST_VERSION', '1.0.0')\n"
-            "(root / 'Cargo.lock').write_text('version = 4\\n[[package]]\\n'\n"
+            "pathlib.Path(os.environ['CARGO_RESOLVER_LOCKFILE_PATH']).write_text('version = 4\\n[[package]]\\n'\n"
             "    'name = \"codex-cooldown-probe-dependency\"\\nversion = \"' + version + '\"\\n')\n"
         )
         cargo.chmod(0o755)
@@ -129,6 +126,8 @@ class SessionStartTests(unittest.TestCase):
         scripts = self.project / "scripts"
         scripts.mkdir()
         (scripts / "codex-cargo-cooldown.py").write_bytes(Path(HOOK).read_bytes())
+        (self.project / ".cargo").mkdir()
+        (self.project / ".cargo/config.toml").write_bytes(POLICY_PATH.read_bytes())
         (self.bin / "python3").symlink_to(sys.executable)
         git = self.bin / "git"
         git.write_text(
@@ -177,33 +176,26 @@ class CooldownIntegrationTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, HOOK, "--probe"],
             cwd=self.project,
-            env=dict(
-                os.environ, PATH=str(Path(CARGO).parent) + ":" + os.environ["PATH"]
-            ),
             capture_output=True,
             text=True,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertIn("公開直後の検証用パッケージを除外しませんでした", result.stderr)
+        self.assertIn(
+            "cooldown 期間内の検証用パッケージを除外しませんでした", result.stderr
+        )
 
     def test_effective_cooldown_policy(self):
         policy = Path(POLICY_PATH).read_text()
-        environment = dict(
-            os.environ, PATH=str(Path(POLICY_CARGO).parent) + ":" + os.environ["PATH"]
-        )
+        redirected = self.project / "Cargo.lock"
+        redirected.write_text("untouched")
+        environment = dict(os.environ, CARGO_RESOLVER_LOCKFILE_PATH=str(redirected))
         (self.project / ".cargo").mkdir()
         config = self.project / ".cargo/config.toml"
         cases = [
             ("shared policy", policy, {}, 0),
             (
-                "another positive duration",
-                policy.replace('"7 days"', '"1 hours"'),
-                {},
-                0,
-            ),
-            (
-                "feature disabled",
-                policy.replace("min-publish-age = true", "min-publish-age = false"),
+                "shortened cooldown",
+                policy.replace('"7 days"', '"6 days"'),
                 {},
                 1,
             ),
@@ -222,7 +214,6 @@ class CooldownIntegrationTests(unittest.TestCase):
                 {"CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE": "0"},
                 1,
             ),
-            ("crates.io override", policy, {"CARGO_REGISTRY_MIN_PUBLISH_AGE": "0"}, 1),
         ]
         for label, content, overrides, expected_status in cases:
             with self.subTest(policy=label):
@@ -239,9 +230,30 @@ class CooldownIntegrationTests(unittest.TestCase):
                 if expected_status:
                     # A resolver error is not proof that a disabled policy was detected.
                     self.assertIn(
-                        "公開直後の検証用パッケージを除外しませんでした", result.stderr
+                        "cooldown 期間内の検証用パッケージを除外しませんでした",
+                        result.stderr,
                     )
-                self.assertFalse((self.project / "Cargo.lock").exists())
+                self.assertEqual(redirected.read_text(), "untouched")
+
+    def test_per_registry_overrides_are_rejected(self):
+        policy = POLICY_PATH.read_text()
+        (self.project / ".cargo").mkdir()
+        config = self.project / ".cargo/config.toml"
+        for extra, overrides in (
+            ('\n[registries.other]\nmin-publish-age = "0"\n', {}),
+            ("", {"CARGO_REGISTRIES_OTHER_MIN_PUBLISH_AGE": "0"}),
+        ):
+            with self.subTest(extra=extra, overrides=overrides):
+                config.write_text(policy + extra)
+                result = subprocess.run(
+                    [sys.executable, HOOK, "--probe"],
+                    cwd=self.project,
+                    env=os.environ | overrides,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("registry 個別", result.stderr)
 
 
 if __name__ == "__main__":
