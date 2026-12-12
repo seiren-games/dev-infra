@@ -10,10 +10,13 @@
 let
   cfg = config.devInfra.rust.devEnvironment;
 
+  # Cargo accepts TOML 1.1. Use the same tomllib for the check and SessionStart.
+  python = if lib.versionAtLeast pkgs.python3.version "3.15" then pkgs.python3 else pkgs.python315;
+
   # Read the expected duration from the locked dev-infra input, while Cargo
   # resolves with the consuming project's configuration and environment.
   cargoCooldownCheck = pkgs.writeShellScriptBin "check-cargo-cooldown" ''
-    exec ${pkgs.python3}/bin/python3 ${../..}/scripts/codex-cargo-cooldown.py --probe
+    exec ${python}/bin/python3 ${../..}/scripts/codex-cargo-cooldown.py --probe
   '';
 
   rustToolchainFreshnessCheck = pkgs.writeShellApplication {
@@ -40,7 +43,7 @@ let
     rustPackages.rustfmt
     pkgs.cargo-audit
     pkgs.cargo-cross
-    pkgs.python3
+    python
     pkgs.tombi
     cargoCooldownCheck
     rustToolchainFreshnessCheck

@@ -1,5 +1,6 @@
 """Test SessionStart handling and cooldown detection with real Cargo."""
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -56,6 +57,7 @@ class SessionStartTests(unittest.TestCase):
         shell.chmod(0o755)
         self.env = dict(
             os.environ,
+            CARGO_HOME=str(self.root / "cargo home"),
             PATH=str(self.bin),
             SHELL=str(shell),
             PROBE_TEST_CALL_LOG=str(self.call_log),
@@ -98,6 +100,22 @@ class SessionStartTests(unittest.TestCase):
     def test_environment_after_login_is_checked(self):
         output = self.hook(PROBE_TEST_LOGIN_VERSION="1.0.1")
         self.assertIs(output["continue"], False)
+
+    def test_login_accepts_toml_11_but_stops_on_an_included_override(self):
+        home = Path(self.env["CARGO_HOME"])
+        home.mkdir()
+        (home / "config.toml").write_text(
+            'include = ["settings.toml"]\n[env]\nFOO = { value = "bar", }\n'
+        )
+        settings = home / "settings.toml"
+        settings.write_text(
+            '[registries.company]\nindex = "https://example.org/index"\n'
+        )
+        self.assertNotIn("continue", self.hook())
+        self.call_log.unlink()
+        settings.write_text('[registries.company]\nmin-publish-age = "0"\n')
+        self.assertIs(self.hook()["continue"], False)
+        self.assertFalse(self.call_log.exists())
 
     def test_resolver_failure_cannot_pass_as_cooldown(self):
         self.assertIs(self.hook(PROBE_TEST_FAIL="1")["continue"], False)
@@ -162,23 +180,31 @@ class CooldownIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="cooldown-integration-")
         self.addCleanup(self.directory.cleanup)
-        self.project = Path(self.directory.name)
+        self.root = Path(self.directory.name)
+        self.project = self.root / "project"
+        self.home = self.root / "cargo home"
+        self.home.mkdir()
+        self.config = self.project / ".cargo/config.toml"
+        self.config.parent.mkdir(parents=True)
+        self.config.write_bytes(POLICY_PATH.read_bytes())
+
+    def probe(self, **environment):
+        return subprocess.run(
+            [sys.executable, HOOK, "--probe"],
+            cwd=self.project,
+            env=dict(os.environ, CARGO_HOME=str(self.home)) | environment,
+            capture_output=True,
+            text=True,
+        )
 
     def test_real_cargo_selects_recent_fixture_when_cooldown_is_disabled(self):
         # A malformed recent index entry could otherwise make the probe falsely
         # pass. Resolve the actual fixtures with a real Cargo and no cooldown.
-        config = self.project / ".cargo"
-        config.mkdir()
-        (config / "config.toml").write_text(
+        self.config.write_text(
             '[registry]\nglobal-min-publish-age = "0"\n'
             '[resolver]\nincompatible-publish-age = "allow"\n'
         )
-        result = subprocess.run(
-            [sys.executable, HOOK, "--probe"],
-            cwd=self.project,
-            capture_output=True,
-            text=True,
-        )
+        result = self.probe()
         self.assertEqual(result.returncode, 1)
         self.assertIn(
             "cooldown 期間内の検証用パッケージを除外しませんでした", result.stderr
@@ -188,9 +214,6 @@ class CooldownIntegrationTests(unittest.TestCase):
         policy = Path(POLICY_PATH).read_text()
         redirected = self.project / "Cargo.lock"
         redirected.write_text("untouched")
-        environment = dict(os.environ, CARGO_RESOLVER_LOCKFILE_PATH=str(redirected))
-        (self.project / ".cargo").mkdir()
-        config = self.project / ".cargo/config.toml"
         cases = [
             ("shared policy", policy, {}, 0),
             (
@@ -217,14 +240,9 @@ class CooldownIntegrationTests(unittest.TestCase):
         ]
         for label, content, overrides, expected_status in cases:
             with self.subTest(policy=label):
-                config.write_text(content)
-                result = subprocess.run(
-                    [sys.executable, HOOK, "--probe"],
-                    cwd=self.project,
-                    env=environment | overrides,
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                self.config.write_text(content)
+                result = self.probe(
+                    CARGO_RESOLVER_LOCKFILE_PATH=str(redirected), **overrides
                 )
                 self.assertEqual(result.returncode, expected_status, result.stderr)
                 if expected_status:
@@ -237,23 +255,97 @@ class CooldownIntegrationTests(unittest.TestCase):
 
     def test_per_registry_overrides_are_rejected(self):
         policy = POLICY_PATH.read_text()
-        (self.project / ".cargo").mkdir()
-        config = self.project / ".cargo/config.toml"
         for extra, overrides in (
             ('\n[registries.other]\nmin-publish-age = "0"\n', {}),
             ("", {"CARGO_REGISTRIES_OTHER_MIN_PUBLISH_AGE": "0"}),
         ):
             with self.subTest(extra=extra, overrides=overrides):
-                config.write_text(policy + extra)
-                result = subprocess.run(
-                    [sys.executable, HOOK, "--probe"],
-                    cwd=self.project,
-                    env=os.environ | overrides,
-                    capture_output=True,
-                    text=True,
-                )
+                self.config.write_text(policy + extra)
+                result = self.probe(**overrides)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("registry 個別", result.stderr)
+
+    def test_nested_overrides_in_ancestor_and_home_configs(self):
+        ancestor = self.root / ".cargo"
+        ancestor.mkdir()
+        for directory in (ancestor, self.home):
+            with self.subTest(directory=directory):
+                (directory / "config.toml").write_text('include = ["parts/a.toml"]\n')
+                parts = directory / "parts"
+                parts.mkdir()
+                (parts / "a.toml").write_text(
+                    'include = [{ path = "../company.toml", optional = true }]\n'
+                )
+                result = self.probe()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                company = directory / "company.toml"
+                company.write_text(
+                    '[env]\nFOO = { value = "bar", }\n'
+                    '[registries.company]\nmin-publish-age = "0"\n'
+                )
+                result = self.probe()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("registry 個別", result.stderr)
+                company.unlink()
+
+    def test_invalid_home_includes_fail_closed(self):
+        for contents in (
+            'include = ["missing.toml"]',
+            'include = ["./config.toml"]',
+            'include = [{ path = "invalid.toml", optional = true }]',
+        ):
+            with self.subTest(contents=contents):
+                (self.home / "invalid.toml").write_text("invalid = [")
+                (self.home / "config.toml").write_text(contents)
+                result = self.probe()
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_busy_cache_does_not_block_or_discard_cargo_home_config(self):
+        self.config.unlink()
+        (self.home / "config.toml").write_text(
+            'include = ["../policy.toml"]\n[env]\nFOO = { value = "bar", }\n'
+        )
+        (self.root / "policy.toml").write_bytes(POLICY_PATH.read_bytes())
+        with (self.home / ".package-cache").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = self.probe()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            {p.name for p in self.home.iterdir()}, {"config.toml", ".package-cache"}
+        )
+
+    def test_cargo_keeps_config_precedence_with_an_isolated_cache(self):
+        (self.home / "config.toml").write_text(
+            '[registries.ignored]\nmin-publish-age = "0"\n'
+        )
+        (self.home / "config").write_text(
+            'include = ["policy.toml"]\n[registry]\nglobal-min-publish-age = "0"\n'
+        )
+        (self.home / "policy.toml").write_bytes(POLICY_PATH.read_bytes())
+        result = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.config.unlink()
+        result = self.probe()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            "cooldown 期間内の検証用パッケージを除外しませんでした", result.stderr
+        )
+        (self.home / "config").write_text('include = ["policy.toml"]\n')
+        result = self.probe()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_cargo_home_already_discovered_from_cwd_is_only_loaded_once(self):
+        alias = self.root / "alias"
+        alias.symlink_to(self.config.parent)
+        self.config.write_text('include = ["../policy.toml"]\n')
+        (self.project / "policy.toml").write_bytes(POLICY_PATH.read_bytes())
+        # Loading the same config via the alias would read the wrong include.
+        (self.root / "policy.toml").write_text(
+            'registries.company.min-publish-age = "0"\n'
+        )
+        result = self.probe(CARGO_HOME=str(alias))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

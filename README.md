@@ -28,7 +28,11 @@ nix develop --no-update-lock-file --command cargo --version
 nix develop --no-update-lock-file --command check-cargo-cooldown
 ```
 
-`sync.py` が更新する Nix input は `dev-infra` だけです。導入先の `nixpkgs` が stable Rust 1.100 以上を提供していない場合は、`nix flake update nixpkgs` で更新し、`flake.lock` の差分を確認してください。Codex の起動時には Bash ログイン後の Cargo でも同じ検証が走ります。Nix 内でのみ成功する場合はログイン後の `PATH` を確認してください。
+`sync.py` が更新する Nix input は `dev-infra` だけです。導入先の `nixpkgs` が stable Rust 1.100 以上を提供していない場合は、`nix flake update nixpkgs` で更新し、`flake.lock` の差分を確認してください。
+
+全レジストリに同じ期間を適用するため、`check-cargo-cooldown` はレジストリごとの `min-publish-age` を検出すると失敗します。環境変数、親ディレクトリや `$CARGO_HOME` の設定、そこから [`include`](https://doc.rust-lang.org/cargo/reference/config.html#include) されたファイルも検査します。
+
+Codex の起動時には Bash ログイン後の Cargo でも同じ検証が走ります。共有の Nix 開発環境には [TOML 1.1 対応の Python](https://docs.python.org/3.15/library/tomllib.html) が含まれます。Nix 内でのみ成功する場合は、Codex 起動時の `python3` が 3.15 以上か、ログイン後の `PATH` で意図した Cargo が選ばれるかを確認してください。
 
 ## Git hook
 
