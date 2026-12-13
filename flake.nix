@@ -142,7 +142,7 @@
               }
               ''
                 cd ${./rust}
-                check-cargo-cooldown
+                check-cargo-cooldown --resolve
                 touch "$out"
               '';
         }

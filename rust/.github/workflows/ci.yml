@@ -51,7 +51,7 @@ jobs:
           echo "RUST_DEV_COMMAND=$RUST_DEV_COMMAND" >> "$GITHUB_ENV"
 
       - name: Verify Cargo dependency cooldown
-        run: '"$RUST_DEV_COMMAND" check-cargo-cooldown'
+        run: '"$RUST_DEV_COMMAND" check-cargo-cooldown --resolve'
 
       - name: Verify stable Rust toolchain freshness
         run: '"$RUST_DEV_COMMAND" check-rust-toolchain-freshness'

@@ -4,4 +4,4 @@
 [[hooks.SessionStart.hooks]]
 type = "command"
 command = 'python3 "$(git rev-parse --show-toplevel)/scripts/codex-cargo-cooldown.py"'
-timeout = 30
+timeout = 60

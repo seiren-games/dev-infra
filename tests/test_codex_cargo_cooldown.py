@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,23 @@ POLICY_PATH = TEST_ROOT / "rust/.cargo/config.toml"
 BASH = os.environ["DEV_INFRA_TEST_BASH"]
 
 
+def mock_nix(directory: Path) -> None:
+    # The build sandbox has no Nix daemon. Return the real checker that Nix
+    # built from dev-infra, keeping it off the login shell's PATH.
+    checker = shutil.which("check-cargo-cooldown")
+    if checker is None:
+        raise RuntimeError("Run the tests in the Rust development environment.")
+    shell = {"variables": {"PATH": {"value": str(Path(checker).parent)}}}
+    nix = directory / "nix"
+    nix.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "assert sys.argv[1] == 'print-dev-env' and '--no-update-lock-file' in sys.argv\n"
+        f"print({json.dumps(shell)!r})\n"
+    )
+    nix.chmod(0o755)
+
+
 class SessionStartTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="cooldown-hook-test-")
@@ -26,31 +44,21 @@ class SessionStartTests(unittest.TestCase):
         self.project = self.root / "rust project"
         self.project.mkdir()
         (self.project / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
-        self.original_files = list(self.project.iterdir())
+        (self.project / ".cargo").mkdir()
+        (self.project / ".cargo/config.toml").write_bytes(POLICY_PATH.read_bytes())
+        self.hook_path = self.project / "scripts" / HOOK.name
+        self.hook_path.parent.mkdir()
+        shutil.copyfile(HOOK, self.hook_path)
+        self.original_files = set(self.project.iterdir())
         self.bin = self.root / "bin"
         self.bin.mkdir()
-        self.call_log = self.root / "cargo-call.json"
-        # The fake resolver supplies outcomes only; the real resolver is checked
-        # separately. It never reports a version or implements cooldown logic.
-        cargo = self.bin / "cargo"
-        cargo.write_text(
-            f"#!{sys.executable}\n"
-            "import json, os, pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            "pathlib.Path(os.environ['PROBE_TEST_CALL_LOG']).write_text(json.dumps(args))\n"
-            "if os.environ.get('PROBE_TEST_FAIL'):\n"
-            "    print('private diagnostic must not leak', file=sys.stderr)\n"
-            "    sys.exit(101)\n"
-            "version = os.environ.get('PROBE_TEST_VERSION', '1.0.0')\n"
-            "pathlib.Path(os.environ['CARGO_RESOLVER_LOCKFILE_PATH']).write_text('version = 4\\n[[package]]\\n'\n"
-            "    'name = \"codex-cooldown-probe-dependency\"\\nversion = \"' + version + '\"\\n')\n"
-        )
-        cargo.chmod(0o755)
+        mock_nix(self.bin)
+        (self.bin / "cargo").symlink_to(shutil.which("cargo"))
         shell = self.bin / "bash"
         shell.write_text(
             f"#!{BASH}\n"
-            "if [[ -n ${PROBE_TEST_LOGIN_VERSION:-} ]]; then\n"
-            '  export PROBE_TEST_VERSION="$PROBE_TEST_LOGIN_VERSION"\n'
+            "if [[ -n ${PROBE_TEST_LOGIN_AGE:-} ]]; then\n"
+            '  export CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="$PROBE_TEST_LOGIN_AGE"\n'
             "fi\n"
             f'exec {shlex.quote(BASH)} --noprofile --norc "$@"\n'
         )
@@ -60,12 +68,11 @@ class SessionStartTests(unittest.TestCase):
             CARGO_HOME=str(self.root / "cargo home"),
             PATH=str(self.bin),
             SHELL=str(shell),
-            PROBE_TEST_CALL_LOG=str(self.call_log),
         )
 
     def hook(self, cwd=None, **env):
         result = subprocess.run(
-            [sys.executable, HOOK],
+            [sys.executable, self.hook_path],
             input=json.dumps(
                 {"hook_event_name": "SessionStart", "cwd": str(cwd or self.project)}
             ),
@@ -78,27 +85,35 @@ class SessionStartTests(unittest.TestCase):
         self.assertNotIn("private diagnostic", result.stdout)
         return json.loads(result.stdout)
 
-    def test_success_does_not_depend_on_cargo_version(self):
+    def test_success_leaves_project_and_cache_untouched(self):
         output = self.hook()
         self.assertNotIn("continue", output)
         self.assertEqual(output["hookSpecificOutput"]["hookEventName"], "SessionStart")
-        arguments = json.loads(self.call_log.read_text())
-        self.assertIn("--offline", arguments)
-        self.assertFalse(
-            any("min-publish-age" in arg or arg.startswith("-Z") for arg in arguments)
-        )
-        manifest = Path(arguments[arguments.index("--manifest-path") + 1])
-        self.assertFalse(manifest.exists(), "probe files should be cleaned up")
-        self.assertEqual(list(self.project.iterdir()), self.original_files)
+        self.assertEqual(set(self.project.iterdir()), self.original_files)
+        self.assertFalse(Path(self.env["CARGO_HOME"]).exists())
 
-    def test_recent_version_is_an_explicit_stop_request(self):
-        output = self.hook(PROBE_TEST_VERSION="1.0.1")
+    def test_synced_hook_uses_the_locked_policy_as_its_reference(self):
+        config = self.project / ".cargo/config.toml"
+        config.write_text(POLICY_PATH.read_text().replace("7 days", "6 days"))
+        output = self.hook()
         self.assertIs(output["continue"], False)
         self.assertIn("cooldown", output["systemMessage"])
         self.assertTrue(output["stopReason"])
 
     def test_environment_after_login_is_checked(self):
-        output = self.hook(PROBE_TEST_LOGIN_VERSION="1.0.1")
+        output = self.hook(PROBE_TEST_LOGIN_AGE="0")
+        self.assertIs(output["continue"], False)
+
+    def test_cargo_clock_and_config_search_overrides_stop_the_session(self):
+        for name, value in (
+            ("__CARGO_TEST_INVOCATION_TIME", "2099-01-01T00:00:00Z"),
+            ("__CARGO_TEST_ROOT", str(self.project)),
+        ):
+            with self.subTest(name=name):
+                self.assertIs(self.hook(**{name: value})["continue"], False)
+
+    def test_shell_function_cannot_mask_the_locked_cargo(self):
+        output = self.hook(**{"BASH_FUNC_cargo%%": "() { return 0; }"})
         self.assertIs(output["continue"], False)
 
     def test_login_accepts_toml_11_but_stops_on_an_included_override(self):
@@ -112,40 +127,42 @@ class SessionStartTests(unittest.TestCase):
             '[registries.company]\nindex = "https://example.org/index"\n'
         )
         self.assertNotIn("continue", self.hook())
-        self.call_log.unlink()
         settings.write_text('[registries.company]\nmin-publish-age = "0"\n')
         self.assertIs(self.hook()["continue"], False)
-        self.assertFalse(self.call_log.exists())
 
-    def test_resolver_failure_cannot_pass_as_cooldown(self):
-        self.assertIs(self.hook(PROBE_TEST_FAIL="1")["continue"], False)
+    def test_invalid_age_stops_session_without_disclosing_the_value(self):
+        output = self.hook(CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE="private diagnostic")
+        self.assertIs(output["continue"], False)
 
     def test_missing_cargo_cannot_pass(self):
         (self.bin / "cargo").unlink()
         self.assertIs(self.hook()["continue"], False)
 
+    def test_missing_locked_checker_stops_the_session(self):
+        (self.bin / "nix").unlink()
+        self.assertIs(self.hook()["continue"], False)
+
     def test_subdirectory_of_rust_project_is_checked(self):
         subdirectory = self.project / "src"
         subdirectory.mkdir()
-        self.assertIs(
-            self.hook(subdirectory, PROBE_TEST_VERSION="1.0.1")["continue"], False
+        self.assertNotIn("continue", self.hook(subdirectory))
+        (subdirectory / ".cargo").mkdir()
+        (subdirectory / ".cargo/config.toml").write_text(
+            'registry.global-min-publish-age = "0"\n'
         )
+        self.assertIs(self.hook(subdirectory)["continue"], False)
 
     def test_shared_hook_checks_even_before_a_manifest_is_created(self):
-        self.assertIs(
-            self.hook(self.root, PROBE_TEST_VERSION="1.0.1")["continue"], False
-        )
+        self.assertIs(self.hook(self.root)["continue"], False)
+        (self.root / ".cargo").mkdir()
+        (self.root / ".cargo/config.toml").write_bytes(POLICY_PATH.read_bytes())
+        self.assertNotIn("continue", self.hook(self.root))
 
     def test_shared_command_finds_script_from_a_subdirectory_with_spaces(self):
         with Path(CONFIG).open("rb") as config:
             command = tomllib.load(config)["hooks"]["SessionStart"][0]["hooks"][0][
                 "command"
             ]
-        scripts = self.project / "scripts"
-        scripts.mkdir()
-        (scripts / "codex-cargo-cooldown.py").write_bytes(Path(HOOK).read_bytes())
-        (self.project / ".cargo").mkdir()
-        (self.project / ".cargo/config.toml").write_bytes(POLICY_PATH.read_bytes())
         (self.bin / "python3").symlink_to(sys.executable)
         git = self.bin / "git"
         git.write_text(
@@ -170,7 +187,6 @@ class SessionStartTests(unittest.TestCase):
         )
         self.assertEqual(result.stderr, "")
         self.assertNotIn("continue", json.loads(result.stdout))
-        self.assertTrue(self.call_log.exists())
 
     def test_missing_working_directory_is_reported(self):
         self.assertIs(self.hook(self.root / "missing")["continue"], False)
@@ -188,70 +204,88 @@ class CooldownIntegrationTests(unittest.TestCase):
         self.config.parent.mkdir(parents=True)
         self.config.write_bytes(POLICY_PATH.read_bytes())
 
-    def probe(self, **environment):
+    def check(self, *args, **environment):
         return subprocess.run(
-            [sys.executable, HOOK, "--probe"],
+            ["check-cargo-cooldown", *args],
             cwd=self.project,
             env=dict(os.environ, CARGO_HOME=str(self.home)) | environment,
             capture_output=True,
             text=True,
+            timeout=20,
         )
 
-    def test_real_cargo_selects_recent_fixture_when_cooldown_is_disabled(self):
-        # A malformed recent index entry could otherwise make the probe falsely
-        # pass. Resolve the actual fixtures with a real Cargo and no cooldown.
-        self.config.write_text(
-            '[registry]\nglobal-min-publish-age = "0"\n'
-            '[resolver]\nincompatible-publish-age = "allow"\n'
-        )
-        result = self.probe()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(
-            "cooldown 期間内の検証用パッケージを除外しませんでした", result.stderr
-        )
-
-    def test_effective_cooldown_policy(self):
-        policy = Path(POLICY_PATH).read_text()
-        redirected = self.project / "Cargo.lock"
-        redirected.write_text("untouched")
-        cases = [
-            ("shared policy", policy, {}, 0),
-            (
-                "shortened cooldown",
-                policy.replace('"7 days"', '"6 days"'),
-                {},
-                1,
-            ),
-            ("zero duration", policy.replace('"7 days"', '"0"'), {}, 1),
-            ("allow policy", policy.replace('"deny"', '"allow"'), {}, 1),
-            ("no policy", "", {}, 1),
-            (
-                "environment allow",
-                policy,
-                {"CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE": "allow"},
-                1,
-            ),
-            (
-                "environment zero",
-                policy,
-                {"CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE": "0"},
-                1,
-            ),
-        ]
-        for label, content, overrides, expected_status in cases:
-            with self.subTest(policy=label):
+    def test_settings_and_environment_must_match_the_locked_policy(self):
+        policy = POLICY_PATH.read_text()
+        for content, overrides in (
+            (policy.replace("7 days", "6 days"), {}),
+            (policy.replace('"deny"', '"allow"'), {}),
+            ("", {}),
+            (policy, {"CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE": "allow"}),
+            (policy, {"CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE": "604770 seconds"}),
+            (policy, {"CARGO_REGISTRY_GLOBAL_MIN_PUBLISH_AGE": "0"}),
+        ):
+            with self.subTest(content=content, overrides=overrides):
                 self.config.write_text(content)
-                result = self.probe(
-                    CARGO_RESOLVER_LOCKFILE_PATH=str(redirected), **overrides
+                for args in ((), ("--resolve",)):
+                    result = self.check(*args, **overrides)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("共有設定", result.stderr)
+
+    def test_only_resolver_mode_executes_cargo(self):
+        # Supply a recording executable as both the Nix and PATH binary.
+        cargo = self.root / "cargo"
+        marker = self.root / "called"
+        cargo.write_text(
+            f"#!{BASH}\necho called > {shlex.quote(str(marker))}\nexit 101\n"
+        )
+        cargo.chmod(0o755)
+        command = [sys.executable, HOOK, "--check", POLICY_PATH, cargo]
+        env = dict(os.environ, PATH=str(self.root), CARGO_HOME=str(self.home))
+        for args in ([], ["--resolve"]):
+            result = subprocess.run(
+                command + args,
+                env=env,
+                cwd=self.project,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, int(bool(args)), result.stderr)
+            self.assertEqual(marker.exists(), bool(args))
+
+    def test_untrusted_cargo_is_never_executed(self):
+        cargo = self.root / "cargo"
+        marker = self.root / "called"
+        cargo.write_text(f"#!{BASH}\necho called > {shlex.quote(str(marker))}\n")
+        cargo.chmod(0o755)
+        for args in ((), ("--resolve",)):
+            result = self.check(*args, PATH=f"{self.root}:{os.environ['PATH']}")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("PATH の Cargo", result.stderr)
+            self.assertFalse(marker.exists())
+
+    def test_real_resolver_uses_only_the_fixture_and_private_lockfiles(self):
+        lockfile = self.project / "Cargo.lock"
+        lockfile.write_text("untouched")
+        self.config.write_text(
+            POLICY_PATH.read_text()
+            + '\n[patch.crates-io]\nremote = { git = "https://example.invalid/other" }\n'
+        )
+        (self.home / "config.toml").write_text(
+            '[patch.crates-io]\nother = { path = "other" }\n'
+        )
+        with (self.home / ".package-cache").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for args in ((), ("--resolve",)):
+                result = self.check(
+                    *args,
+                    TMPDIR=str(self.project),
+                    CARGO_RESOLVER_LOCKFILE_PATH=str(lockfile),
                 )
-                self.assertEqual(result.returncode, expected_status, result.stderr)
-                if expected_status:
-                    # A resolver error is not proof that a disabled policy was detected.
-                    self.assertIn(
-                        "cooldown 期間内の検証用パッケージを除外しませんでした",
-                        result.stderr,
-                    )
-                self.assertEqual(redirected.read_text(), "untouched")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(lockfile.read_text(), "untouched")
+        self.assertEqual(
+            {p.name for p in self.home.iterdir()}, {"config.toml", ".package-cache"}
+        )
 
     def test_per_registry_overrides_are_rejected(self):
         policy = POLICY_PATH.read_text()
@@ -261,7 +295,7 @@ class CooldownIntegrationTests(unittest.TestCase):
         ):
             with self.subTest(extra=extra, overrides=overrides):
                 self.config.write_text(policy + extra)
-                result = self.probe(**overrides)
+                result = self.check(**overrides)
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("registry 個別", result.stderr)
 
@@ -276,14 +310,14 @@ class CooldownIntegrationTests(unittest.TestCase):
                 (parts / "a.toml").write_text(
                     'include = [{ path = "../company.toml", optional = true }]\n'
                 )
-                result = self.probe()
+                result = self.check()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 company = directory / "company.toml"
                 company.write_text(
                     '[env]\nFOO = { value = "bar", }\n'
                     '[registries.company]\nmin-publish-age = "0"\n'
                 )
-                result = self.probe()
+                result = self.check()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("registry 個別", result.stderr)
                 company.unlink()
@@ -297,25 +331,11 @@ class CooldownIntegrationTests(unittest.TestCase):
             with self.subTest(contents=contents):
                 (self.home / "invalid.toml").write_text("invalid = [")
                 (self.home / "config.toml").write_text(contents)
-                result = self.probe()
+                result = self.check()
                 self.assertEqual(result.returncode, 1)
                 self.assertNotIn("Traceback", result.stderr)
 
-    def test_busy_cache_does_not_block_or_discard_cargo_home_config(self):
-        self.config.unlink()
-        (self.home / "config.toml").write_text(
-            'include = ["../policy.toml"]\n[env]\nFOO = { value = "bar", }\n'
-        )
-        (self.root / "policy.toml").write_bytes(POLICY_PATH.read_bytes())
-        with (self.home / ".package-cache").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            result = self.probe()
-            self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            {p.name for p in self.home.iterdir()}, {"config.toml", ".package-cache"}
-        )
-
-    def test_cargo_keeps_config_precedence_with_an_isolated_cache(self):
+    def test_extensionless_config_and_project_precedence(self):
         (self.home / "config.toml").write_text(
             '[registries.ignored]\nmin-publish-age = "0"\n'
         )
@@ -323,17 +343,38 @@ class CooldownIntegrationTests(unittest.TestCase):
             'include = ["policy.toml"]\n[registry]\nglobal-min-publish-age = "0"\n'
         )
         (self.home / "policy.toml").write_bytes(POLICY_PATH.read_bytes())
-        result = self.probe()
+        result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.config.unlink()
-        result = self.probe()
+        result = self.check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn(
-            "cooldown 期間内の検証用パッケージを除外しませんでした", result.stderr
-        )
         (self.home / "config").write_text('include = ["policy.toml"]\n')
-        result = self.probe()
+        result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_settings_are_merged_per_key_in_cargo_order(self):
+        (self.home / "config.toml").write_text(
+            'registry.global-min-publish-age = "0"\nresolver.incompatible-publish-age = "allow"\n'
+        )
+        ancestor = self.root / ".cargo"
+        ancestor.mkdir()
+        (ancestor / "config.toml").write_text(
+            'resolver.incompatible-publish-age = "deny"\n'
+        )
+        (self.config.parent / "disabled.toml").write_text(
+            'registry.global-min-publish-age = "0"\n'
+        )
+        (self.config.parent / "enabled.toml").write_text(
+            'registry.global-min-publish-age = "7 days"\n'
+        )
+        for first, last, expected in (
+            ("disabled", "enabled", 0),
+            ("enabled", "disabled", 1),
+        ):
+            with self.subTest(last=last):
+                self.config.write_text(f'include = ["{first}.toml", "{last}.toml"]\n')
+                result = self.check()
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_cargo_home_already_discovered_from_cwd_is_only_loaded_once(self):
         alias = self.root / "alias"
@@ -344,7 +385,7 @@ class CooldownIntegrationTests(unittest.TestCase):
         (self.root / "policy.toml").write_text(
             'registries.company.min-publish-age = "0"\n'
         )
-        result = self.probe(CARGO_HOME=str(alias))
+        result = self.check(CARGO_HOME=str(alias))
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

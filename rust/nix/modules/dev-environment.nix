@@ -13,10 +13,10 @@ let
   # Cargo accepts TOML 1.1. Use the same tomllib for the check and SessionStart.
   python = if lib.versionAtLeast pkgs.python3.version "3.15" then pkgs.python3 else pkgs.python315;
 
-  # Read the expected duration from the locked dev-infra input, while Cargo
-  # resolves with the consuming project's configuration and environment.
+  # Both the policy and the executable come from this locked environment.
   cargoCooldownCheck = pkgs.writeShellScriptBin "check-cargo-cooldown" ''
-    exec ${python}/bin/python3 ${../..}/scripts/codex-cargo-cooldown.py --probe
+    exec ${python}/bin/python3 ${../../scripts/codex-cargo-cooldown.py} \
+      --check ${../../.cargo/config.toml} ${rustPackages.cargo}/bin/cargo "$@"
   '';
 
   rustToolchainFreshnessCheck = pkgs.writeShellApplication {
@@ -30,11 +30,20 @@ let
 
   # Stable Cargo supports min-publish-age from 1.100. Some nixpkgs revisions
   # ship that toolchain while still defaulting to 1.99.
+  # Test the actual package set. An overlay may redirect only pkgs.cargo.
   rustPackages =
-    if lib.versionAtLeast pkgs.cargo.version "1.100" then
-      pkgs.rustPackages
-    else
-      pkgs.rustPackages_1_100 or (throw "Update nixpkgs to provide stable Rust 1.100 or newer");
+    lib.findFirst
+      (
+        packages:
+        packages != null
+        && builtins.match "[0-9]+[.][0-9]+[.][0-9]+" packages.cargo.version != null
+        && lib.versionAtLeast packages.cargo.version "1.100"
+      )
+      (throw "Update nixpkgs to provide stable Rust 1.100 or newer")
+      [
+        pkgs.rustPackages
+        (pkgs.rustPackages_1_100 or null)
+      ];
 
   sharedPackages = [
     rustPackages.cargo

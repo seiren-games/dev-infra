@@ -25,14 +25,22 @@ python3 sync.py
 
 ```sh
 nix develop --no-update-lock-file --command cargo --version
-nix develop --no-update-lock-file --command check-cargo-cooldown
+nix develop --no-update-lock-file --command check-cargo-cooldown --resolve
 ```
 
 `sync.py` が更新する Nix input は `dev-infra` だけです。導入先の `nixpkgs` が stable Rust 1.100 以上を提供していない場合は、`nix flake update nixpkgs` で更新し、`flake.lock` の差分を確認してください。
 
-全レジストリに同じ期間を適用するため、`check-cargo-cooldown` はレジストリごとの `min-publish-age` を検出すると失敗します。環境変数、親ディレクトリや `$CARGO_HOME` の設定、そこから [`include`](https://doc.rust-lang.org/cargo/reference/config.html#include) されたファイルも検査します。
+### 起動時の設定チェック
 
-Codex の起動時には Bash ログイン後の Cargo でも同じ検証が走ります。共有の Nix 開発環境には [TOML 1.1 対応の Python](https://docs.python.org/3.15/library/tomllib.html) が含まれます。Nix 内でのみ成功する場合は、Codex 起動時の `python3` が 3.15 以上か、ログイン後の `PATH` で意図した Cargo が選ばれるかを確認してください。
+direnv と Codex の起動時に `check-cargo-cooldown` が設定を読み取ります。Cargo の実行や依存解決は行いません。Codex は `nix print-dev-env` で導入先の開発環境から検証コマンドを取得し、Bash ログイン後の環境を調べます。
+
+- `PATH` の Cargo が共有の Nix 開発環境の実行ファイルを指していることを確認します。シンボリックリンクは使えます。rustup や独自のラッパーが優先されている場合は検証が止まります。
+- `registry.global-min-publish-age` と `resolver.incompatible-publish-age` を、`flake.lock` で固定した dev-infra の共有設定と比較します。設定ファイルの値と、指定されている環境変数の値はそれぞれ一致する必要があります。期間は同じ長さでも表記が違えば不一致になります。
+- 全レジストリに同じ期間を適用するため、レジストリごとの `min-publish-age` は禁止しています。カレントディレクトリとその祖先、`$CARGO_HOME`、そこから [`include`](https://doc.rust-lang.org/cargo/reference/config.html#include) された設定、環境変数が検査対象です。
+
+### CI での動作確認
+
+CI と dev-infra のテストは `check-cargo-cooldown --resolve` を実行します。設定チェックに続き、一時ディレクトリ内のレジストリでオフラインの依存解決を2回行います。共有設定がない場合は公開直後の最新版、適用した場合は期間を経過した版が選ばれることを確認します。プロジェクトの依存関係や通常の Cargo キャッシュは使いません。
 
 ## Git hook
 
