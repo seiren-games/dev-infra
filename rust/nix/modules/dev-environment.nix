@@ -10,6 +10,15 @@
 let
   cfg = config.devInfra.rust.devEnvironment;
 
+  # Cargo accepts TOML 1.1. Use the same tomllib for the check and SessionStart.
+  python = if lib.versionAtLeast pkgs.python3.version "3.15" then pkgs.python3 else pkgs.python315;
+
+  # Both the policy and the executable come from this locked environment.
+  cargoCooldownCheck = pkgs.writeShellScriptBin "check-cargo-cooldown" ''
+    exec ${python}/bin/python3 ${../../scripts/codex-cargo-cooldown.py} \
+      --check ${../../.cargo/config.toml} ${rustPackages.cargo}/bin/cargo "$@"
+  '';
+
   rustToolchainFreshnessCheck = pkgs.writeShellApplication {
     name = "check-rust-toolchain-freshness";
     runtimeInputs = with pkgs; [
@@ -19,86 +28,35 @@ let
     text = builtins.readFile ../../scripts/check-rust-toolchain-freshness;
   };
 
-  sharedPackages = with pkgs; [
-    cargo-audit
-    cargo-cross
-    python3
-    clippy
-    rustc
-    rustfmt
-    tombi
+  # Stable Cargo supports min-publish-age from 1.100. Some nixpkgs revisions
+  # ship that toolchain while still defaulting to 1.99.
+  # Test the actual package set. An overlay may redirect only pkgs.cargo.
+  rustPackages =
+    lib.findFirst
+      (
+        packages:
+        packages != null
+        && builtins.match "[0-9]+[.][0-9]+[.][0-9]+" packages.cargo.version != null
+        && lib.versionAtLeast packages.cargo.version "1.100"
+      )
+      (throw "Update nixpkgs to provide stable Rust 1.100 or newer")
+      [
+        pkgs.rustPackages
+        (pkgs.rustPackages_1_100 or null)
+      ];
+
+  sharedPackages = [
+    rustPackages.cargo
+    rustPackages.clippy
+    rustPackages.rustc
+    rustPackages.rustfmt
+    pkgs.cargo-audit
+    pkgs.cargo-cross
+    python
+    pkgs.tombi
+    cargoCooldownCheck
     rustToolchainFreshnessCheck
   ];
-
-  # Keep these values in sync with the official dated Rust nightly channel manifest.
-  # `commit` is Cargo's commit reported by `cargo --version --verbose`.
-  nightlyCargoRelease = {
-    date = "2026-07-20";
-    version = "1.99.0-nightly";
-    commit = "3efb1f477e99b42974b982d939fd100303cdf7db";
-    hashes = {
-      aarch64-apple-darwin = "sha256-H1LnQ5uaXXnhU8hpebHoWbMYC2lFRSCrTpx/YYtpBdA=";
-      aarch64-unknown-linux-gnu = "sha256-/VPhPdY2ONWdjEP0DaYLBlBVGRbDxw8/FvfsoPcv7CU=";
-      x86_64-apple-darwin = "sha256-fbS9qjc04KJtkUZBtd/TM20tcSU4ZsUQheBXe/TrA6w=";
-      x86_64-unknown-linux-gnu = "sha256-TlUA/GIDTTtCRQqSH0CO6eSqzV5t5Sp4/XNtYhWImjg=";
-    };
-  };
-
-  nightlyCargoTarget = pkgs.stdenv.hostPlatform.rust.rustcTarget;
-  nightlyCargoHash =
-    nightlyCargoRelease.hashes.${nightlyCargoTarget}
-      or (throw "nightly Cargo is not available for ${nightlyCargoTarget}");
-
-  nightlyCargo = pkgs.stdenv.mkDerivation {
-    pname = "cargo-nightly";
-    version = "${nightlyCargoRelease.version}-${nightlyCargoRelease.date}";
-
-    src = pkgs.fetchurl {
-      url = "https://static.rust-lang.org/dist/${nightlyCargoRelease.date}/cargo-nightly-${nightlyCargoTarget}.tar.xz";
-      hash = nightlyCargoHash;
-    };
-
-    nativeBuildInputs = lib.optional (!pkgs.stdenv.hostPlatform.isDarwin) pkgs.autoPatchelfHook;
-    buildInputs = [ pkgs.bash ] ++ lib.optional (!pkgs.stdenv.hostPlatform.isDarwin) pkgs.gcc.cc.lib;
-
-    postPatch = ''
-      patchShebangs .
-    '';
-
-    installPhase = ''
-      runHook preInstall
-
-      ./install.sh --prefix="$out" --components=cargo
-    ''
-    + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
-      install_name_tool -change "/usr/lib/libcurl.4.dylib" \
-        "${lib.getLib pkgs.curl}/lib/libcurl.4.dylib" "$out/bin/cargo"
-    ''
-    + ''
-      runHook postInstall
-    '';
-
-    passthru = {
-      inherit (nightlyCargoRelease) commit date;
-    };
-
-    meta = {
-      homepage = "https://doc.rust-lang.org/cargo/";
-      description = "Nightly Cargo with min-publish-age support";
-      mainProgram = "cargo";
-      sourceProvenance = [ lib.sourceTypes.binaryNativeCode ];
-      license = [
-        lib.licenses.mit
-        lib.licenses.asl20
-      ];
-      platforms = [
-        "aarch64-darwin"
-        "aarch64-linux"
-        "x86_64-darwin"
-        "x86_64-linux"
-      ];
-    };
-  };
 in
 {
   options.devInfra.rust.devEnvironment = {
@@ -107,14 +65,6 @@ in
       default = [ ];
       description = ''
         Additional tool packages exposed by the shared Rust development environment.
-      '';
-    };
-
-    cargoPackage = lib.mkOption {
-      type = lib.types.package;
-      readOnly = true;
-      description = ''
-        Pinned nightly Cargo required to enforce the shared dependency publish-age policy.
       '';
     };
 
@@ -130,24 +80,20 @@ in
       type = lib.types.package;
       readOnly = true;
       description = ''
-        Project-scoped development shell that puts the pinned nightly Cargo on PATH.
+        Project-scoped development shell with the stable Rust toolchain.
       '';
     };
   };
 
   config.devInfra.rust.devEnvironment = {
-    cargoPackage = nightlyCargo;
-
     package = pkgs.buildEnv {
       name = "dev-infra-rust-dev-environment";
-      paths = [ (lib.hiPrio cfg.cargoPackage) ] ++ sharedPackages ++ cfg.packages;
+      paths = sharedPackages ++ cfg.packages;
     };
 
     devShell = pkgs.mkShell {
       name = "dev-infra-rust-dev-environment";
       packages = [ cfg.package ];
-
-      DEV_INFRA_RUST_NIGHTLY_CARGO_COMMIT = cfg.cargoPackage.commit;
     };
   };
 }

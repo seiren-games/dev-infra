@@ -47,27 +47,6 @@
           rustDevEnvironment = evalRustDevEnvironment pkgs;
           rustDevEnvironmentPackage = rustDevEnvironment.config.devInfra.rust.devEnvironment.package;
           rustDevEnvironmentShell = rustDevEnvironment.config.devInfra.rust.devEnvironment.devShell;
-          cargoPackage = rustDevEnvironment.config.devInfra.rust.devEnvironment.cargoPackage;
-          cargoCheckManifest = pkgs.writeText "Cargo.toml" ''
-            [package]
-            name = "cargo-min-publish-age-check"
-            version = "0.0.0"
-            edition = "2024"
-
-            [lib]
-            path = "lib.rs"
-
-            [dependencies]
-            bar = "1"
-          '';
-          cargoCheckRegistryConfig = pkgs.writeText "config.json" ''
-            {"dl":"file:///nonexistent"}
-          '';
-          # With the resolver clock below, 1.0.0 is 14 days old and 1.1.0 is 2 days old.
-          cargoCheckRegistryEntries = pkgs.writeText "bar" ''
-            {"name":"bar","vers":"1.0.0","deps":[],"cksum":"0000000000000000000000000000000000000000000000000000000000000000","features":{},"yanked":false,"pubtime":"2006-07-25T00:00:00Z"}
-            {"name":"bar","vers":"1.1.0","deps":[],"cksum":"1111111111111111111111111111111111111111111111111111111111111111","features":{},"yanked":false,"pubtime":"2006-08-06T00:00:00Z"}
-          '';
         in
         {
           git-hooks = pkgs.runCommand "git-hooks-check" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
@@ -87,12 +66,10 @@
               ''
                 cargo-audit --version \
                   | grep -Fx 'cargo-audit ${pkgs.cargo-audit.version}'
-                test "$(readlink -f "$(command -v rustc)")" \
-                  = "$(readlink -f ${pkgs.rustc}/bin/rustc)"
-                test "$(readlink -f "$(command -v cargo-clippy)")" \
-                  = "$(readlink -f ${pkgs.clippy}/bin/cargo-clippy)"
-                test "$(readlink -f "$(command -v cargo-fmt)")" \
-                  = "$(readlink -f ${pkgs.rustfmt}/bin/cargo-fmt)"
+                cargo --version | grep -E '^cargo [0-9]+\.[0-9]+\.[0-9]+ '
+                test "$(cargo --version | cut -d ' ' -f2)" = "$(rustc --version | cut -d ' ' -f2)"
+                cargo clippy --version
+                cargo fmt --version
                 tombi --version \
                   | grep -F 'tombi ${pkgs.tombi.version} '
                 touch "$out"
@@ -159,73 +136,13 @@
               '';
 
           rust-min-publish-age =
-            assert rustDevEnvironmentShell.DEV_INFRA_RUST_NIGHTLY_CARGO_COMMIT == cargoPackage.commit;
             pkgs.runCommand "rust-min-publish-age-check"
               {
-                nativeBuildInputs = [
-                  rustDevEnvironmentPackage
-                  pkgs.git
-                ];
+                nativeBuildInputs = [ rustDevEnvironmentPackage ];
               }
               ''
-                cargo --version --verbose > cargo-version
-                grep -Fx "commit-hash: ${cargoPackage.commit}" cargo-version
-
-                cargo -Z help > unstable-features
-                grep -F -- "-Z min-publish-age" unstable-features
-
                 cd ${./rust}
-                cargo -Zunstable-options config get unstable.min-publish-age > "$TMPDIR/min-publish-age"
-                cargo -Zunstable-options config get resolver.incompatible-publish-age > "$TMPDIR/incompatible-publish-age"
-                cargo -Zunstable-options config get registry.global-min-publish-age > "$TMPDIR/global-min-publish-age"
-
-                grep -Fx 'unstable.min-publish-age = true' "$TMPDIR/min-publish-age"
-                grep -Fx 'resolver.incompatible-publish-age = "deny"' "$TMPDIR/incompatible-publish-age"
-                grep -Fx 'registry.global-min-publish-age = "7 days"' "$TMPDIR/global-min-publish-age"
-
-                if cargo -Zunstable-options config get registry.min-publish-age > /dev/null 2>&1; then
-                  echo "registry.min-publish-age must not override the global policy" >&2
-                  exit 1
-                fi
-
-                if cargo -Zunstable-options config get registries 2> /dev/null \
-                  | grep -F ".min-publish-age"; then
-                  echo "registries.<name>.min-publish-age must not override the global policy" >&2
-                  exit 1
-                fi
-
-                mkdir -p \
-                  "$TMPDIR/cargo-home" \
-                  "$TMPDIR/project/.cargo" \
-                  "$TMPDIR/project/lockfile" \
-                  "$TMPDIR/registry/3/b"
-                cp ${cargoCheckRegistryConfig} "$TMPDIR/registry/config.json"
-                cp ${cargoCheckRegistryEntries} "$TMPDIR/registry/3/b/bar"
-                git -C "$TMPDIR/registry" init --quiet
-                git -C "$TMPDIR/registry" add config.json 3/b/bar
-                git -C "$TMPDIR/registry" \
-                  -c user.name=check \
-                  -c user.email=check@example.invalid \
-                  -c commit.gpgSign=false \
-                  commit --quiet -m fixture
-
-                cp ${cargoCheckManifest} "$TMPDIR/project/Cargo.toml"
-                cp ${./rust/.cargo/config.toml} "$TMPDIR/project/.cargo/config.toml"
-                touch "$TMPDIR/project/lib.rs"
-                cd "$TMPDIR/project"
-                # Cargo's test clock keeps the seven-day boundary deterministic.
-                CARGO_HOME="$TMPDIR/cargo-home" \
-                  CARGO_RESOLVER_LOCKFILE_PATH="$TMPDIR/project/lockfile/Cargo.lock" \
-                  __CARGO_TEST_INVOCATION_TIME="2006-08-08T00:00:00Z" \
-                  cargo \
-                    --config 'source.crates-io.replace-with="cooldown-fixture"' \
-                    --config "source.cooldown-fixture.registry=\"file://$TMPDIR/registry\"" \
-                    generate-lockfile
-                test -f "$TMPDIR/project/lockfile/Cargo.lock"
-                test ! -e "$TMPDIR/project/Cargo.lock"
-                grep -A1 -Fx 'name = "bar"' "$TMPDIR/project/lockfile/Cargo.lock" \
-                  | grep -Fx 'version = "1.0.0"'
-
+                check-cargo-cooldown --resolve
                 touch "$out"
               '';
         }
@@ -234,14 +151,12 @@
             pkgs.runCommand "rust-python-tests"
               {
                 nativeBuildInputs = [
-                  pkgs.python3
+                  rustDevEnvironmentPackage
                   pkgs.git
                 ];
                 DEV_INFRA_TEST_ROOT = ./.;
                 DEV_INFRA_TEST_BASH = "${pkgs.bash}/bin/bash";
                 DEV_INFRA_TEST_TOMBI = "${pkgs.tombi}/bin/tombi";
-                DEV_INFRA_TEST_CARGO = "${pkgs.cargo}/bin/cargo";
-                DEV_INFRA_TEST_POLICY_CARGO = "${cargoPackage}/bin/cargo";
               }
               ''
                 python3 -B -m unittest discover -s ${./tests} -p 'test_*.py' -v

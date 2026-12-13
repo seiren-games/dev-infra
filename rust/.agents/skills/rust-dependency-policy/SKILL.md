@@ -14,5 +14,5 @@ description: Rustのregistry依存を追加・更新するときに使用する�
 ## 禁止事項
 
 - `Cargo.toml`の直接編集や、メジャー更新以外のversion指定により古いversionへ固定すること。
-- min-publish-ageを適用しない `cargo upgrade` または `cargo update --breaking` で依存を更新すること。
-- stable Cargo、設定や環境変数のoverrideなどでpublish-age policyを無効化・弱体化すること。
+- `cargo upgrade` など、Cargo の publish-age policy を適用しないツールで依存を更新すること。
+- 未対応の Cargo や、設定・環境変数の上書きで publish-age policy を無効化・弱体化すること。
